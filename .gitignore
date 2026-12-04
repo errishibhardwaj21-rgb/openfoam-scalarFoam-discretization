@@ -1,0 +1,16 @@
+# Ignore ParaView dummy files and solver logs
+*.foam
+log.*
+# Ignore mesh binary/large files if needed (keep blockMeshDict in system/)
+**/polyMesh/points
+**/polyMesh/faces
+**/polyMesh/owner
+**/polyMesh/neighbour
+
+# Ignore intermediate time steps (keep 0/ and final time 5/)
+0.*/
+1*/
+2*/
+3*/
+4*/
+5.*/
