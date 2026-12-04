@@ -17,7 +17,7 @@ FoamFile
 
 defaultFieldValues
 (
-    volVectorFieldValue U (0 0 0)
+    volVectorFieldValue U (1 0 0)
     volScalarFieldValue T 0.0
 );
 
