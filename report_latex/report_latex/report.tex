@@ -1,0 +1,562 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[T1]{fontenc}
+\setlength{\emergencystretch}{3em}
+
+\lstset{basicstyle=\ttfamily\footnotesize,frame=single,rulecolor=\color{gray!50},
+        backgroundcolor=\color{gray!5},columns=fullflexible,keepspaces=true,
+        breaklines=true,xleftmargin=4pt,xrightmargin=4pt}
+\newcommand{\of}{OpenFOAM}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Diffusion and Convection Schemes for a Scalar Pulse\\
+in the 1-D Shock Tube: an \of{} Study}
+\author{Your Name \\ \small Course / Student ID}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A square temperature pulse is placed in the centre of the 1-D shock-tube mesh of the
+\code{sonicFoam} tutorial and transported for \SI{5}{s} with \of{}'s scalar transport solver.
+Four diffusion coefficients are compared with the flow at rest. Six convection schemes are then
+compared for pure advection at \SI{1}{m/s}. Diffusion behaves exactly as theory predicts. Among
+the convection schemes, \code{upwind} smears the pulse as if a diffusivity of
+\SI{5.5e-3}{m^2/s} had been added. The unlimited higher-order schemes oscillate. \code{QUICK}
+has the lowest error, and \code{vanLeer} is the only higher-order scheme that stays strictly
+between 0 and 1. The \code{cubic} scheme shows a striking artefact: small wiggles travel
+\emph{backwards} at \SI{1.5}{m/s}, reach the inlet and create a spurious second pulse that
+raises the total heat content by 44\,\%. The report explains this with a Fourier analysis of
+the scheme.
+\end{abstract}
+
+%=====================================================================
+\section{Aim of the study}
+The aims of this study are:
+\begin{enumerate}
+\item to set up and run a scalar transport case in \of{} on the 1-D shock-tube mesh, with a
+      block of temperature initialised in the centre of the tube by \code{setFields};
+\item to study \textbf{pure diffusion} ($\mathbf{U}=0$) for diffusion coefficients
+      $D_T = 0,\ 10^{-4},\ 10^{-2}$ and $\SI{1}{m^2/s}$, and to explain the results physically
+      and in terms of the \code{fvSchemes} settings;
+\item to study \textbf{pure convection} ($\mathbf{U}=(1,0,0)$~m/s, $D_T=0$) with the
+      divergence schemes \code{upwind}, \code{linearUpwind}, quadratic, \code{cubic},
+      \code{vanLeer} and \code{QUICK};
+\item to explain why the convection schemes change the shape of the temperature profile,
+      including why the \code{cubic} scheme sends disturbances backwards; and
+\item to identify the most accurate convection scheme from the list.
+\end{enumerate}
+
+%=====================================================================
+\section{Introduction}
+Computational fluid dynamics replaces the continuous transport equations with algebraic
+equations on a mesh. In the finite-volume method used by \of{}, the domain is split into cells,
+and the change of a quantity in a cell is computed from the fluxes through its faces. The
+unknowns are stored at the cell centres, but the fluxes need values on the faces. The rule used
+to estimate a face value from nearby cell values is the \emph{interpolation} or
+\emph{discretisation scheme}. It is chosen by the user in \code{system/fvSchemes}.
+
+The choice of scheme matters most for the convective term. A poor scheme can smear sharp
+features as if the fluid were much more diffusive than it really is. It can also create
+oscillations and values outside the physical range, such as a negative concentration. A
+very sharp initial condition is a good test of these errors, because the exact solution is
+known. A square pulse that is only convected must keep its shape and simply move with the flow.
+A pulse that only diffuses must spread exactly as diffusion theory predicts. Any difference from
+these exact solutions is caused by the numerical method.
+
+This study uses the 1-D shock tube of the \code{sonicFoam} tutorial only as a mesh. The physics
+solved is the transport of a passive temperature-like scalar.
+
+%=====================================================================
+\section{Theory}
+\subsection{Governing equation}
+The solver integrates the linear convection--diffusion equation for a passive scalar $T$,
+\begin{equation}
+\frac{\partial T}{\partial t} + \nabla\cdot(\mathbf{U}T) - \nabla\cdot(D_T\nabla T) = 0,
+\label{eq:transport}
+\end{equation}
+written in \of{} as
+\code{fvm::ddt(T) + fvm::div(phi,T) - fvm::laplacian(DT,T)}. The velocity is prescribed and
+constant; it enters only through the face flux $\phi=\mathbf{U}_f\cdot\mathbf{S}_f$. In 1-D
+with constant $U$ and $D_T$ there are two simple exact solutions:
+\begin{itemize}
+\item \textbf{pure convection} ($D_T=0$): $T(x,t)=T_0(x-Ut)$. The pulse moves at speed $U$ without
+      any change of shape.
+\item \textbf{pure diffusion} ($U=0$, infinite domain): each edge of the square pulse becomes an
+      error function,
+      \begin{equation}
+      T(x,t)=\tfrac12\left[\operatorname{erf}\!\left(\frac{x+a}{\sqrt{4D_Tt}}\right)
+      -\operatorname{erf}\!\left(\frac{x-a}{\sqrt{4D_Tt}}\right)\right],\qquad a=\SI{0.5}{m}.
+      \end{equation}
+      The spreading distance grows as the diffusion length $\ell_D=\sqrt{2D_Tt}$.
+\end{itemize}
+
+\subsection{Finite-volume discretisation}
+Integrating Eq.~\eqref{eq:transport} over cell $P$ of width $\Delta x$ and applying Gauss'
+theorem gives
+\begin{equation}
+\Delta x\,\frac{\mathrm{d}T_P}{\mathrm{d}t}
++ U\,(T_{e}-T_{w}) - D_T\left(\frac{T_E-T_P}{\Delta x}-\frac{T_P-T_W}{\Delta x}\right)=0,
+\end{equation}
+where $e$ and $w$ are the east and west faces. The diffusive term uses the \code{Gauss linear
+corrected} Laplacian, which is the second-order central difference shown. Time integration is
+implicit \code{Euler}. The convective face values $T_e$, $T_w$ come from the divergence scheme.
+For a face between the upwind cell $C$ and the downwind cell $D$, with the next cell upstream
+denoted $U\!U$ and the next downstream $D\!D$, the schemes on a uniform mesh are:
+\begin{center}
+\small
+\begin{tabular}{lll}
+\toprule
+Scheme & Face value $T_f$ & Type\\
+\midrule
+\code{upwind} & $T_C$ & 1st order, bounded\\
+\code{linearUpwind} & $T_C+\tfrac14(T_D-T_{U\!U})$ & 2nd order upwind, unbounded\\
+\code{LUST} & $0.75\,\tfrac12(T_C+T_D)+0.25\,T_f^{\text{linearUpwind}}$ & 2nd order, unbounded\\
+\code{cubic} & $\tfrac{1}{16}(-T_{U\!U}+9T_C+9T_D-T_{D\!D})$ & centred, unbounded\\
+QUICK polynomial & $\tfrac18(-T_{U\!U}+6T_C+3T_D)$ & 3rd order upwind\\
+\code{vanLeer}, \code{QUICK} & limited blend of upwind and higher order & TVD (limited)\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Numerical diffusion and numerical dispersion}
+A Taylor-series expansion of the discrete equation gives the \emph{modified equation}: the PDE
+that the scheme actually solves. For \code{upwind} with implicit Euler it is
+\begin{equation}
+\frac{\partial T}{\partial t}+U\frac{\partial T}{\partial x}
+=\underbrace{\left(\frac{U\Delta x}{2}+\frac{U^2\Delta t}{2}\right)}_{D_{\text{num}}}
+\frac{\partial^2 T}{\partial x^2}+\dots
+\label{eq:modified}
+\end{equation}
+The leading error is an \emph{even} derivative, so it acts like an extra diffusion
+coefficient $D_{\text{num}}$. This is \textbf{numerical diffusion}: it smears gradients.
+
+Second- and higher-order schemes cancel the $\Delta x$ term. Their leading error is an
+\emph{odd} derivative, $\partial^3T/\partial x^3$. This term does not damp waves but changes
+their speed: \textbf{numerical dispersion}. A square pulse contains Fourier components of every
+wavelength. When short waves travel at the wrong speed they separate from the rest and appear
+as wiggles next to every jump. Godunov's theorem states that no \emph{linear} scheme of better
+than first order can be free of such oscillations. Total-variation-diminishing (TVD) schemes
+such as \code{vanLeer} and \code{QUICK} avoid this limit by being non-linear. They compute the
+gradient ratio $r=(T_C-T_{U\!U})/(T_D-T_C)$ in every face and blend towards \code{upwind}
+where $r$ signals a jump or an extremum.
+
+\subsection{Fourier analysis: speed and damping of each wavelength}
+\label{sec:fourier}
+Substituting a single Fourier mode $T_j=\hat T\,e^{\mathrm{i}kx_j}$ into the semi-discrete
+equation shows how each linear scheme treats each wavelength. The scheme replaces the exact
+wavenumber $k$ with a \emph{modified wavenumber} $\kappa(k)$. Its real part sets the speed
+of the wave and its imaginary part sets the damping. For \code{cubic} the result is
+\begin{equation}
+\kappa\Delta x = \tfrac54\sin\theta-\tfrac18\sin2\theta,\qquad \theta=k\Delta x,
+\end{equation}
+which is \emph{purely real}: \code{cubic} has no damping at any wavelength. A wave packet
+travels at the group velocity $v_g = U\,\mathrm{d}(\kappa\Delta x)/\mathrm{d}\theta$:
+\begin{equation}
+\frac{v_g}{U} = \tfrac54\cos\theta-\tfrac14\cos2\theta .
+\label{eq:vg}
+\end{equation}
+For long waves ($\theta\to0$) $v_g\to U$, which is correct. For the shortest wave the mesh can
+hold, a two-cell wiggle ($\theta=\pi$), $v_g=-\tfrac54-\tfrac14=\mathbf{-1.5\,U}$. Such a
+packet therefore moves \emph{against} the flow, one and a half times faster than the flow
+itself. Figure~\ref{fig:theory} compares all the linear schemes. Every one of them carries
+short waves backwards. The difference is in panel~(b): the upwind-biased schemes damp the
+short waves strongly, while \code{cubic} does not damp them at all. Of the schemes in this
+study, only \code{cubic} lets its wiggles survive long enough to travel far.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/dispersion_theory.pdf}
+\caption{Fourier analysis of the linear schemes on a uniform mesh. (a) Group velocity of a wave
+packet; the dashed line is the exact value $U$. (b) Numerical damping rate. \code{cubic}
+(thick orange) has zero damping, and its shortest waves travel at $-1.5\,U$.}
+\label{fig:theory}
+\end{figure}
+
+%=====================================================================
+\section{\of{} case set-up}
+\subsection{Mesh, initial and boundary conditions}
+The mesh is the unchanged \code{blockMeshDict} of
+\path{$FOAM_TUTORIALS/compressible/sonicFoam/laminar/shockTube}. It is one hexahedral block
+from $x=-5$ to $\SI{5}{m}$ with $1000\times1\times1$ cells, so $\Delta x=\SI{0.01}{m}$. The two
+tube ends form the patch \code{sides}. The four lateral faces are \code{empty}, which makes the
+problem one-dimensional. Both $T$ and $\mathbf{U}$ are \code{zeroGradient} on \code{sides}, as
+in the tutorial. The initial pulse is set with \code{setFields}:
+\begin{lstlisting}
+defaultFieldValues ( volVectorFieldValue U (1 0 0)     // (0 0 0) for diffusion
+                     volScalarFieldValue T 0.0 );
+regions ( boxToCell { box (-0.5 -1 -1) (0.5 1 1);
+                      fieldValues ( volScalarFieldValue T 1.0 ); } );
+\end{lstlisting}
+\code{setFields} overwrites the \emph{entire} velocity field with the default value. The
+velocity in \code{defaultFieldValues} must therefore match \code{0/U}. Otherwise the
+``convection'' cases silently run with $U=0$, which was the cause of an early, failed set of
+runs in this project.
+
+\subsection{Solver settings}
+The \code{controlDict}, \code{fvSchemes} and \code{fvSolution} were taken from
+\path{$FOAM_TUTORIALS/basic/scalarTransportFoam/pitzDaily} and modified as listed in
+Table~\ref{tab:setup}. All runs were made with \of{} v2412 and the solver
+\code{scalarTransportFoam}, which solves Eq.~\eqref{eq:transport}. Each case was run with
+\code{blockMesh}, \code{setFields} and the solver, and the results were sampled along
+$y=z=0$ with ParaView's \emph{Plot Over Line} (1000 points) and from the cell values of the
+written time directories.
+
+\begin{table}[H]
+\centering
+\caption{Case settings. Only the entries that differ between the two studies are split.}
+\label{tab:setup}
+\footnotesize
+\begin{tabular}{lll}
+\toprule
+Setting & Diffusion cases & Convection cases\\
+\midrule
+\code{0/U}, \code{setFieldsDict} & $(0\ 0\ 0)$ & $(1\ 0\ 0)$\\
+\code{DT} (\code{transportProperties}) & $0,\ 10^{-4},\ 10^{-2},\ 1$ & 0\\
+\code{div(phi,T)} & \code{Gauss linearUpwind grad(T)} (inactive) & varied, see below\\
+\code{deltaT} & 0.01 & 0.001 ($\mathrm{Co}=U\Delta t/\Delta x=0.1$)\\
+\code{endTime} & 5 & 5\\
+\code{writeControl / writeInterval} & \code{timeStep} / 50 (every \SI{0.5}{s}) &
+   \code{timeStep} / 50 (every \SI{0.05}{s})\\
+\code{ddtSchemes} & \multicolumn{2}{l}{\code{Euler}}\\
+\code{laplacian(DT,T)} & \multicolumn{2}{l}{\code{Gauss linear corrected}}\\
+Solver for $T$ & \multicolumn{2}{l}{\code{PBiCGStab} + \code{DILU}, tolerance $10^{-6}$}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The six convection cases differ only in the line
+\begin{lstlisting}
+div(phi,T)  Gauss upwind;                 // conv_upwind
+div(phi,T)  Gauss linearUpwind grad(T);   // conv_linearUpwind
+div(phi,T)  Gauss LUST grad(T);           // conv_quadratic (see note)
+div(phi,T)  Gauss cubic;                  // conv_cubic
+div(phi,T)  Gauss vanLeer;                // conv_vanLeer
+div(phi,T)  Gauss QUICK;                  // conv_QUICK
+\end{lstlisting}
+\of{} has no scheme called plain \code{quadratic}. The ``quadratic'' case was therefore run with
+\code{LUST} (linear-upwind stabilised transport), a fixed 75/25 blend of central and
+\code{linearUpwind} interpolation. It is labelled ``LUST'' in all results. The quadratic
+polynomial itself is the base of \code{QUICK}, which is included.
+
+\subsection{End time and the outlet}
+At \SI{1}{m/s} the leading edge of the pulse (initially at $x=0.5$) reaches the outlet at
+$t=\SI{4.5}{s}$, so at $t=\SI{5}{s}$ half of the pulse has left the tube. Results are shown at
+\SI{5}{s} as required. The quantitative comparison uses $t=\SI{4}{s}$, when the exact
+solution, $T=1$ for $3.5<x<4.5$~m, still lies entirely inside the tube.
+
+%=====================================================================
+\section{Results and discussion}
+\subsection{Pure diffusion}
+Figure~\ref{fig:diffcont} shows the temperature field along the tube at $t=\SI{5}{s}$.
+Figure~\ref{fig:diffprof} shows the same data as line plots. Table~\ref{tab:diff} summarises
+them.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/diffusion_contours.pdf}
+\caption{Temperature contours along the tube at $t=\SI{5}{s}$ for the four diffusion
+coefficients ($U=0$), with the initial field at the top.}
+\label{fig:diffcont}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\linewidth]{figs/diffusion_profiles.pdf}
+\caption{Centreline temperature at $t=\SI{5}{s}$ for pure diffusion.}
+\label{fig:diffprof}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Pure diffusion at $t=\SI{5}{s}$.}
+\label{tab:diff}
+\small
+\begin{tabular}{lcccc}
+\toprule
+$D_T$ [\si{m^2/s}] & 0 & $10^{-4}$ & $10^{-2}$ & 1\\
+\midrule
+Diffusion length $\sqrt{2D_Tt}$ [m] & 0 & 0.032 & 0.32 & 3.16\\
+Diffusion length in cells & 0 & 3.2 & 32 & 316\\
+$T_{\max}$ / $T_{\min}$ & 1.000 / 0.000 & 1.000 / 0.000 & 0.886 / 0.000 & 0.127 / 0.073\\
+$\int T\,\mathrm{d}x$ & 1.000 & 1.000 & 1.000 & 1.000\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Observations.}
+\begin{itemize}
+\item $D_T=0$: nothing changes. With $U=0$ and no diffusion, $\partial T/\partial t=0$ and the
+      square pulse is preserved exactly.
+\item $D_T=10^{-4}$: only the two edges are rounded, over about three cells. The plateau is
+      untouched. In a contour plot of the whole tube this is barely visible.
+\item $D_T=10^{-2}$: the edges have spread by about $\pm\SI{0.3}{m}$. The two diffusion
+      fronts have met in the middle, so the peak has fallen to 0.886 and the profile is
+      becoming bell-shaped.
+\item $D_T=1$: the diffusion length is larger than the half-length of the tube. Heat reaches
+      both ends, where \code{zeroGradient} acts as an insulated wall. The tube tends towards
+      the uniform mean temperature $\bar T=\SI{1}{m}/\SI{10}{m}=0.1$; at \SI{5}{s} it lies
+      between 0.073 and 0.127.
+\item In every case $\int T\,\mathrm{d}x=1$ to four digits. The finite-volume method is
+      conservative, and no heat leaves through insulated ends.
+\end{itemize}
+
+\paragraph{Physical meaning.}
+$D_T$ is the thermal diffusivity $\alpha=k/(\rho c_p)$: how fast a material conducts heat
+compared with how much heat it stores. $D_T=10^{-4}$ is of the same order as metals such as
+aluminium ($\approx\SI{1e-4}{m^2/s}$) and a few times larger than air
+($\approx\SI{2e-5}{m^2/s}$). $D_T=10^{-2}$ and $1$ are far above any molecular value. Values
+like these describe a turbulent \emph{eddy} diffusivity, where mixing by eddies spreads heat
+orders of magnitude faster than conduction. Small $D_T$ means a hot slug keeps its identity for
+a long time. Large $D_T$ means it quickly mixes out to a uniform temperature. In a moving fluid
+the competition between the two transport mechanisms is measured by the P\'eclet number
+$\mathrm{Pe}=UL/D_T$.
+
+\paragraph{Control through \code{fvSchemes}.}
+The value of $D_T$ is set in \code{transportProperties}, but \code{fvSchemes} controls how
+diffusion is computed and how much \emph{extra} diffusion the numerics add:
+\begin{itemize}
+\item \code{laplacianSchemes}: \code{laplacian(DT,T) Gauss linear corrected} sets the
+      interpolation of $D_T$ to the faces (\code{linear}, \code{harmonic}) and the surface-normal
+      gradient (\code{corrected}, \code{uncorrected}, \code{limited 0.5}). The correction
+      matters on non-orthogonal meshes. With \code{default none}, as in these cases, every
+      Laplacian term must be listed explicitly, which guards against using an unintended scheme.
+\item \code{divSchemes}: the convection scheme adds numerical diffusion that cannot be told
+      apart from physical diffusion. With \code{upwind} it is $D_{\text{num}}\approx U\Delta x/2$
+      (Section~\ref{sec:conv}). Choosing the divergence scheme is therefore also a way of
+      controlling the \emph{effective} diffusivity of a simulation.
+\item \code{ddtSchemes}: implicit \code{Euler} adds $U^2\Delta t/2$. \code{backward} or
+      \code{CrankNicolson 0.9} removes most of it.
+\end{itemize}
+
+\subsection{Pure convection}
+\label{sec:conv}
+Figure~\ref{fig:t0t5} shows all six schemes at $t=0$ and $t=\SI{5}{s}$ over the whole tube.
+Figures~\ref{fig:overlay} and~\ref{fig:multiples} zoom in on the pulse at $t=\SI{4}{s}$, and
+Table~\ref{tab:err} quantifies the differences. The front width is the distance between
+$T=0.9$ and $T=0.1$ on the falling edge, and the error norms are
+$L_1=\sum|T-T_{\text{exact}}|\Delta x$ and
+$L_2=\big(\sum(T-T_{\text{exact}})^2\Delta x\big)^{1/2}$.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{figs/convection_t0_t5.pdf}
+\caption{Pure advection ($U=\SI{1}{m/s}$, $D_T=0$): all schemes at $t=0$ and $t=\SI{5}{s}$. At
+\SI{5}{s} half of the physical pulse has left through the outlet. The orange pulse near
+$x\approx-3.3$~m is produced by the \code{cubic} scheme (Section~\ref{sec:cubic}).}
+\label{fig:t0t5}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\linewidth]{figs/convection_overlay_t4.pdf}
+\caption{All schemes at $t=\SI{4}{s}$, zoomed on the pulse; exact solution dashed.}
+\label{fig:overlay}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{figs/convection_multiples_t4.pdf}
+\caption{Each scheme against the exact solution (dashed) at $t=\SI{4}{s}$. The extremes in the
+titles are taken over the whole tube.}
+\label{fig:multiples}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Accuracy of the convection schemes at $t=\SI{4}{s}$. Exact: $0\le T\le1$, front width
+0, $\int T\,\mathrm{d}x=1$.}
+\label{tab:err}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+Scheme & $T_{\max}$ & $T_{\min}$ & Front [m] & $L_1$ & $L_2$ & $\int T\,\mathrm{d}x$\\
+\midrule
+\code{upwind}        & 0.983 & $\phantom{-}0.000$ & 0.54 & 0.334 & 0.313 & 0.999\\
+\code{linearUpwind}  & 1.005 & $-0.005$ & 0.16 & 0.104 & 0.176 & 1.000\\
+\code{LUST} (quadratic case) & 1.033 & $-0.033$ & 0.17 & 0.113 & 0.182 & 1.000\\
+\code{cubic}         & 1.001 & $-0.086$ & 0.16 & 0.558$^\ast$ & 0.553$^\ast$ & 1.444\\
+\code{vanLeer}       & 1.000 & $\phantom{-}0.000$ & 0.17 & 0.110 & 0.180 & 1.000\\
+\code{QUICK}         & 1.007 & $-0.007$ & 0.16 & \textbf{0.103} & \textbf{0.175} & 1.000\\
+\bottomrule
+\end{tabular}
+
+\vspace{3pt}{\footnotesize $^\ast$ Dominated by the spurious inlet pulse. Over the physical
+pulse alone ($2.5<x<5$~m) \code{cubic} gives $L_1=0.101$.}
+\end{table}
+
+\paragraph{What is observed.}
+\begin{itemize}
+\item \textbf{All schemes move the pulse at the right speed}: its centre is at
+      $x=\SI{4.00}{m}$ at $t=\SI{4}{s}$ in every case.
+\item \textbf{\code{upwind}} turns the square into a smooth bell. The front is 0.54~m wide and
+      the peak has dropped to 0.983, but $T$ never leaves $[0,1]$. The profile agrees to within
+      0.004 with the exact \emph{diffusion} solution for
+      $D=U\Delta x/2+U^2\Delta t/2=0.005+0.0005=\SI{5.5e-3}{m^2/s}$, confirming
+      Eq.~\eqref{eq:modified}. In other words, \code{upwind} behaves exactly as if a physical
+      diffusivity between the $10^{-4}$ and $10^{-2}$ cases of the diffusion study had been
+      added.
+\item \textbf{\code{linearUpwind}} keeps the edges sharp (0.16~m), but a small overshoot
+      (1.005) and undershoot ($-0.005$) appear at the corners.
+\item \textbf{\code{LUST}} is three-quarters central differencing, so it has little damping and
+      the largest wiggles of the stable schemes, $\pm3.3\,\%$.
+\item \textbf{\code{vanLeer}} is sharp and perfectly bounded: no value above 1 or below 0. Its
+      limiter switches locally towards \code{upwind} at the jumps.
+\item \textbf{\code{QUICK}} has the smallest error of all schemes and a front as sharp as any.
+      Its limiter removes most of the oscillation of the underlying quadratic polynomial,
+      leaving a small overshoot of 0.7\,\%.
+\item \textbf{\code{cubic}} keeps the physical pulse sharp, with the lowest error over the
+      pulse alone. However, it produces a large spurious pulse far upstream and breaks
+      conservation (Section~\ref{sec:cubic}).
+\item Every higher-order scheme has a front width of 0.16--0.17~m. This is the width
+      produced by the time-discretisation error $U^2\Delta t/2=\SI{5e-4}{m^2/s}$ alone
+      ($1.81\sqrt{4Dt}=\SI{0.16}{m}$). At $\mathrm{Co}=0.1$ the remaining smearing of the good
+      schemes is therefore set by \code{Euler}, not by the convection scheme.
+\end{itemize}
+
+\paragraph{Why the schemes change the original profile.}
+Each scheme replaces the exact face value with an approximation, and the truncation error acts
+like an additional term in the equation. For \code{upwind} that term is a second derivative,
+which damps all gradients and smears the pulse (numerical diffusion). For the higher-order
+linear schemes it is a third derivative, which makes waves of different length travel at
+different speeds (numerical dispersion). The sharp edges, which contain many short waves, then
+break up into wiggles (Gibbs-like over- and undershoots). The limited schemes avoid both
+problems as far as Godunov's theorem allows. They use the accurate scheme in smooth regions and
+fall back towards \code{upwind} only at the jumps, so the pulse stays sharp with little or no
+oscillation.
+
+\subsection{Why the \code{cubic} scheme goes backwards}
+\label{sec:cubic}
+Figure~\ref{fig:sequence} shows frames from the ParaView animation of the convection runs, and
+Fig.~\ref{fig:xt} shows the full time history of the \code{cubic} solution as an $x$--$t$
+diagram. The sequence of events is:
+\begin{enumerate}
+\item At $t=0$ the two jumps of the square pulse create short wiggles, just as for the other
+      higher-order schemes.
+\item For \code{cubic}, these wiggles detach from the pulse and travel \textbf{to the left},
+      against the flow. By $t=\SI{1}{s}$ they are at $x\approx-2$ and $-1$~m, and by
+      $t=\SI{2}{s}$ at $-3.5$ and $-2.5$~m. Their leading edge moves at \SI{-1.52}{m/s}.
+\item The leading packet reaches the inlet at $x=\SI{-5}{m}$ at $t\approx\SI{3}{s}$, which is
+      $(5-0.5)/1.5$.
+\item A smooth spurious pulse of height $\approx0.7$ and width $\approx0.66$~m then enters the
+      tube and travels to the right at the flow speed. At $t=\SI{4}{s}$ it spans
+      $-4.7<x<-4.0$~m, at \SI{5}{s} $-3.7<x<-3.0$~m.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/paraview_sequence.jpg}
+\caption{Frames from the ParaView animation (\emph{Plot Over Line}, all six schemes). The orange
+\code{cubic} wiggles move left from the pulse edges, reach the inlet at $t\approx\SI{3}{s}$ and
+are re-injected as a spurious pulse. The legend entry ``quardratic'' is the \code{LUST} case.}
+\label{fig:sequence}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{figs/cubic_xt.pdf}
+\caption{$x$--$t$ diagram of the \code{cubic} solution, with the colour scale clipped at
+$\pm0.05$ to show the small wiggles. The dashed lines have slope $-1.5$~m/s, as predicted by
+Eq.~\eqref{eq:vg}. The data come from a 1-D re-implementation of the same discretisation, which
+reproduces the \of{} \code{cubic} fields at $t=4$, 4.5 and \SI{5}{s} to within $5\times10^{-6}$;
+only $t\ge\SI{4}{s}$ of the \of{} output is kept in the repository.}
+\label{fig:xt}
+\end{figure}
+
+\paragraph{Explanation.}
+The backward motion follows directly from Section~\ref{sec:fourier}. \code{cubic} is a
+\emph{centred} interpolation: it uses two cells on each side of the face with equal weight, so
+it introduces no numerical damping (Fig.~\ref{fig:theory}b). Its dispersion relation,
+Eq.~\eqref{eq:vg}, gives the shortest resolvable waves a group velocity of $-1.5\,U$. The
+wiggles created at the jumps are exactly such short waves. Nothing damps them, so they travel
+upstream as coherent wave packets at \SI{-1.5}{m/s}. The measured speed of \SI{-1.52}{m/s}
+agrees with this prediction. The physical pulse itself consists mostly of long waves, which
+travel at the correct speed $U$. This is why the main \code{cubic} pulse arrives in the right
+place and looks very good. Upwind-biased schemes create the same backward-moving short waves,
+but damp them within a few cells, so they never become visible.
+
+\paragraph{Why a new pulse appears at the inlet.}
+The left end of the tube is an inflow boundary with \code{zeroGradient} for $T$. On an inflow
+face this condition sets the incoming value equal to the value in the first cell, so it does
+not prescribe what enters the domain. When the wiggles arrive, the first cell is no longer
+zero. The boundary then admits fluid at that temperature, which raises the first cell further.
+With no damping in the scheme, this feedback builds up a sustained inflow of $T\approx0.7$ for
+about \SI{0.66}{s}. The result is the spurious pulse, which the flow then carries downstream.
+
+\paragraph{Effect on the results.}
+\begin{itemize}
+\item \textbf{Conservation is violated}: the total heat in the tube rises from 1.00 to 1.44 by
+      $t=\SI{4}{s}$. The extra 0.44 entered through a boundary where, physically, only $T=0$
+      should flow in.
+\item \textbf{Unphysical values}: $T$ falls to $-0.086$ near the inlet.
+\item \textbf{A false feature}: a second ``hot slug'' appears that has no physical cause. In an
+      engineering simulation this would be indistinguishable from a real hot spot.
+\item \textbf{The error is easy to miss}: near the physical pulse \code{cubic} is actually the
+      most accurate scheme ($L_1=0.101$). A plot zoomed on the pulse alone would suggest that
+      \code{cubic} is the best choice.
+\end{itemize}
+The artefact needs both a non-dissipative scheme and an inflow boundary that does not fix the
+incoming value. It could be removed by splitting the \code{sides} patch into \code{inlet}
+(\code{fixedValue 0}) and \code{outlet} (\code{zeroGradient} or \code{inletOutlet}) patches,
+or by using a bounded scheme such as \code{limitedCubic}. \code{cubic} remains a good choice for
+smooth, well-resolved flows such as LES or acoustics, where low dissipation is essential. It is
+not suitable for discontinuous or bounded quantities.
+
+\subsection{Most accurate convection scheme}
+\code{QUICK} is the most accurate scheme from the list for this problem. It has the lowest
+$L_1$ and $L_2$ errors ($0.103$ and $0.175$), one of the sharpest fronts, correct
+conservation, and only a 0.7\,\% overshoot, less than a quarter of that of \code{LUST}. Its
+third-order polynomial captures the corners of the plateau better than the second-order schemes,
+and its limiter suppresses most of the dispersive oscillation. \code{linearUpwind} is almost as
+accurate ($L_1=0.104$) but oscillates slightly more. If strict boundedness is required, for
+example for a mass fraction, the phase fraction in VOF or turbulence quantities, \code{vanLeer}
+is the better choice. It costs only about 6\,\% more error ($L_1=0.110$) and gives no
+over- or undershoot at all. \code{upwind} is robust and bounded but three times less accurate.
+\code{cubic} and \code{LUST} are the least suitable for a discontinuous scalar.
+
+%=====================================================================
+\section{Conclusion}
+\begin{itemize}
+\item The 1-D shock-tube mesh with a square temperature pulse is a simple but demanding test of
+      \of{}'s discretisation schemes, because the exact solutions are known.
+\item \textbf{Diffusion}: the pulse spreads in proportion to $\sqrt{D_Tt}$ and conserves heat
+      exactly. $D_T=10^{-4}$ only rounds the edges; $D_T=1$ mixes the tube to the mean value 0.1.
+      Physically, $D_T$ is the thermal diffusivity. The large values represent turbulent mixing
+      rather than conduction. In \code{fvSchemes} the user controls diffusion through
+      \code{laplacianSchemes}, and the \emph{effective} diffusivity through \code{divSchemes} and
+      \code{ddtSchemes}.
+\item \textbf{Convection}: all schemes move the pulse at the correct speed, but change its shape.
+      \code{upwind} adds numerical diffusion of $U\Delta x/2+U^2\Delta t/2=\SI{5.5e-3}{m^2/s}$,
+      which was confirmed against the analytical diffusion solution. The unlimited
+      higher-order schemes are dispersive and oscillate at the jumps.
+\item \textbf{\code{QUICK}} is the most accurate scheme from the list. \code{vanLeer} is the best
+      strictly bounded scheme. At $\mathrm{Co}=0.1$ the remaining front width of all
+      higher-order schemes comes from the first-order Euler time scheme.
+\item \textbf{\code{cubic}} has no numerical damping. Its two-cell wiggles travel backwards at
+      $-1.5\,U$, exactly as the Fourier analysis predicts. At the \code{zeroGradient} inflow
+      they are converted into a spurious pulse that raises the heat content by 44\,\%. The
+      discretisation scheme and the boundary conditions must be chosen together, and a solution
+      must always be checked for conservation and physical bounds, not just for how sharp it
+      looks.
+\end{itemize}
+
+\appendix
+\section{Case files}
+All case directories, results at $t=0$, 4, 4.5 and \SI{5}{s}, the ParaView plotting script and
+animations are available at\\
+\url{https://github.com/errishibhardwaj21-rgb/openfoam-scalarFoam-discretization}.
+
+\end{document}
